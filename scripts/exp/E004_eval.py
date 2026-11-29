@@ -19,6 +19,8 @@ S5 generation: greedy P2 first turn (temperature 0, max 512, stop </search> / </
   md5 of "<id>|relabel|<k>", k = 0..4) and asserts exactly 5 samples per question before writing
   (collect_closed_samples; test: scripts/exp/test_E004_relabel.py; output check: E004_check_relabel.py).
 --no-prefix-cache: engine with enable_prefix_caching=False (E006; vLLM 0.8.5 prefix caching garbled some rollouts).
+--forced (E007 Table F): only P2 under depth_policy exact:0 / exact:1 (E002 P2-f0 / P2-f1 settings) into step<k>/P2-f0,
+  P2-f1; no S5, no relabel.
 --only-relabel: skip the P1/P2/P6 rollouts and the S5 turn. --model-path: evaluate this model instead of
   hf/step_<k> (start model check: --model-path <Qwen2.5-3B-Instruct snapshot> --run start --step 0).
 Outputs: $DATA_ROOT/logs/E004/eval/<run>/step<k>/{P1,P2,P6}/{samples.jsonl, run.json}, .../step<k>/s5_turn1.jsonl,
@@ -40,6 +42,9 @@ from E002_prompts import CONDITIONS, make_prompt  # noqa: E402
 from E002_run import SET, URL, N, MAX_MODEL_LEN, BatchRetriever, malformed, parse  # noqa: E402
 
 PROMPTS = ["P2", "P1", "P6"]
+# --forced (E007 Table F, 2026-11-24): P2 with forced depth, as E002 P2-f0 / P2-f1 (E002_run DEPTH f0 / f1); no S5, no relabel
+FORCED = ["P2-f0", "P2-f1"]
+FORCED_DEPTH = {"P2-f0": "exact:0", "P2-f1": "exact:1"}
 
 
 N_RELABEL = 5
@@ -81,14 +86,17 @@ async def main_async(a):
             final = o
         return final
 
-    for cond in ([] if a.only_relabel else PROMPTS):
+    conds = FORCED if a.forced else ([] if a.only_relabel else PROMPTS)
+    for cond in conds:
         out = os.path.join(base, cond)
+        depth_policy = FORCED_DEPTH.get(cond, "max:3")
+        pcond = cond.split("-")[0]
         if os.path.exists(f"{out}/run.json"):
             continue
         os.makedirs(out, exist_ok=True)
         t0 = time.time()
         cfg = RolloutConfig(max_turns=3, topk=3, max_obs_tokens=500, response_length=4096, invalid_action="retry",
-                            depth_policy="max:3")
+                            depth_policy=depth_policy)
         retriever = BatchRetriever(topk=3)
         sem = asyncio.Semaphore(a.concurrency)
 
@@ -120,7 +128,7 @@ async def main_async(a):
                     "em": int(ans is not None and exact_match(ans, r["answers"]) == 1.0)}
 
         async def question(r):
-            ids = tok.encode(make_prompt(cond, "chat", tok, r["question"]), add_special_tokens=False)
+            ids = tok.encode(make_prompt(pcond, "chat", tok, r["question"]), add_special_tokens=False)
             samples = await asyncio.gather(*[episode(r, k, ids) for k in range(N)])
             return {"id": r["id"], "source": r["source"], "bin": r["bin"], "question": r["question"],
                     "answers": r["answers"], "prompt_tokens": len(ids), "samples": samples}
@@ -129,8 +137,8 @@ async def main_async(a):
         with open(f"{out}/samples.jsonl", "w") as f:
             for q in results:
                 f.write(json.dumps(q) + "\n")
-        meta = {"run": a.run, "step": a.step, "model_path": path, "prefix_caching": not a.no_prefix_cache, "condition": cond, "instruction_demos": CONDITIONS[cond],
-                "depth_policy": "max:3", "cfg": cfg.__dict__, "n_questions": len(rows), "n_samples": N, "set": SET,
+        meta = {"run": a.run, "step": a.step, "model_path": path, "prefix_caching": not a.no_prefix_cache, "condition": cond, "instruction_demos": CONDITIONS[pcond],
+                "depth_policy": depth_policy, "cfg": cfg.__dict__, "n_questions": len(rows), "n_samples": N, "set": SET,
                 "retrieval_queries": retriever.n_queries, "wall_s": round(time.time() - t0, 1),
                 "gpu": os.environ.get("CUDA_VISIBLE_DEVICES"), "git_commit": git("rev-parse", "--short", "HEAD"),
                 "git_dirty_files": len(git("status", "--porcelain").splitlines())}
@@ -138,6 +146,8 @@ async def main_async(a):
         print(json.dumps({k: meta[k] for k in ("run", "step", "condition", "wall_s")}), flush=True)
 
     # S5 generation: greedy P2 first turn
+    if a.forced:
+        return
     if not a.only_relabel and not os.path.exists(f"{base}/s5_turn1.jsonl"):
         sp = SamplingParams(temperature=0.0, max_tokens=512, stop=["</search>", "</answer>"], include_stop_str_in_output=True)
 
@@ -188,6 +198,7 @@ def main():
     p.add_argument("--model-path", default=None)
     p.add_argument("--no-prefix-cache", action="store_true")  # E006 (2026-11-22): evaluation with prefix caching off
     p.add_argument("--concurrency", type=int, default=1024)
+    p.add_argument("--forced", action="store_true")  # E007 Table F: only P2-f0 and P2-f1 (forced 0 / 1 search) -> step<k>/P2-f0, P2-f1
     asyncio.run(main_async(p.parse_args()))
 
 

@@ -10,6 +10,12 @@
 #  - finished run (hf/step_100 confirmed): global_step_100 shards + optimizer state deleted, and the merged hf/step_40,
 #    hf/step_80 deleted (card: keep merged 20, 60, 100). A run stopped early keeps all its merged steps and its latest
 #    full checkpoint.
+# Restart (2026-11-25, after E007-N-s0 died at step 61 on retrieval-server read timeouts):
+#   START=<run id> [RESUME_FIRST="<step> <tag>"] T1=4608 T2=3072 bash scripts/exp/E007_chain.sh >> chain.log 2>&1
+#   groups before START's group are skipped (already done and evaluated); runs of the current group with a confirmed
+#   hf/step_100 count as done; RESUME_FIRST resumes START from ckpt/global_step_<step> (E007_train.sh resume).
+#   A training failure from retrieval timeouts ("retrieval failed after") is resumed once from the latest full
+#   checkpoint at the same MAX_TOKENS_PER_GPU (like the OOM retry); a second one stops the chain.
 set -u
 cd "$(dirname "$0")/../.."
 export DATA_ROOT=${DATA_ROOT:-/data/erfan/search-agent-rl-data}
@@ -68,14 +74,15 @@ guard() {       # $1 run dir, $2 training pid: disk guard after each confirmed c
 }
 
 run_arm() {     # $1 run id. Returns 0 done, 2 arm stopped (stop rule / 2nd OOM / disk), 1 chain stop.
-  local arm=$1 d=$E/$1 attempt=1 T=$T1 launch="full" tp sw L k
+  local arm=$1 d=$E/$1 attempt=1 T=$T1 launch="full" tp sw L k rtry=0
+  if [ -n "${2:-}" ]; then L=$(archive $d | tail -1); launch="resume $2"; log "arm $arm: restart resume $2 (latest full checkpoint $L)"; fi
   while true; do
     log "arm $arm attempt $attempt: $launch, MAX_TOKENS_PER_GPU=$T"
     if [ "$launch" = full ]; then
       MAX_TOKENS_PER_GPU=$T bash scripts/exp/E007_train.sh full $arm > $E/$arm-launch.log 2>&1 &
     else
-      set -- $launch
-      MAX_TOKENS_PER_GPU=$T bash scripts/exp/E007_train.sh resume $arm $2 $3 > $E/$arm-$3-launch.log 2>&1 &
+      set -- ${launch#resume }
+      MAX_TOKENS_PER_GPU=$T bash scripts/exp/E007_train.sh resume $arm $1 $2 > $E/$arm-$2-launch.log 2>&1 &
     fi
     tp=$!
     sleep 20
@@ -98,6 +105,14 @@ run_arm() {     # $1 run id. Returns 0 done, 2 arm stopped (stop rule / 2nd OOM 
     if [ -f $d/STOP_REGIME ]; then log "arm $arm: REGIME STOP at step 1: $(tr '\n' ' ' < $d/STOP_REGIME)"; return 2; fi
     if [ -f $d/STOP ]; then log "arm $arm: stop rule: $(tr '\n' ' ' < $d/STOP); arm stopped; confirmed: $(ls $d/hf 2>/dev/null | tr '\n' ' ')"; return 2; fi
     if [ $gr = 1 ] || [ -f $d/STOP_DISK ]; then log "arm $arm: disk guard stop; confirmed: $(ls $d/hf 2>/dev/null | tr '\n' ' ')"; return 2; fi
+    if ! grep -q "OutOfMemoryError" $d/train.log && grep -q "retrieval failed after" $d/train.log && [ $rtry = 0 ]; then
+      L=$(archive $d | tail -1)
+      [ "$L" -gt 0 ] && [ -n "$(ls $d/ckpt/global_step_$L/actor/model_world_size_*.pt 2>/dev/null)" ] \
+        || { log "arm $arm: retrieval failure, no complete checkpoint to resume from; chain stops"; return 1; }
+      k=1; while [ -e $d/base_commit.r$k.txt ]; do k=$((k + 1)); done
+      rtry=1; launch="resume $L r$k"
+      log "arm $arm: retrieval-server timeout; resuming once from global_step_$L with MAX_TOKENS_PER_GPU=$T"; continue
+    fi
     if ! grep -q "OutOfMemoryError" $d/train.log; then log "arm $arm failed without CUDA OOM (stall or other); chain stops"; return 1; fi
     if [ $attempt = 2 ]; then log "arm $arm: second CUDA OOM; arm stopped; confirmed: $(ls $d/hf 2>/dev/null | tr '\n' ' ')"; return 2; fi
     L=$(archive $d | tail -1)
@@ -137,12 +152,18 @@ eval_group() {  # run ids
 }
 
 gpus_free || exit 1
+START=${START:-}; skipping=0; [ -n "$START" ] && { skipping=1; log "restart: START=$START RESUME_FIRST=${RESUME_FIRST:-none}"; }
 for grp in "E007-S-s1 E007-S-s2 E007-O-s1 E007-O-s2" "E007-N-s0 E007-Sshuf-s0" "E007-S-l01-s0 E007-S-l05-s0" "E007-C-s1"; do
   done_runs=""
+  if [ $skipping = 1 ]; then
+    if [[ " $grp " != *" $START "* ]]; then log "restart: skipping group (done): $grp"; continue; fi
+    skipping=0
+  fi
   for r in $grp; do
+    if [ -n "$START" ] && [ -f $E/$r/hf/step_100/LOAD_OK.json ] && [ $r != "$START" ]; then done_runs="$done_runs $r"; continue; fi
     F=$(free_gb)
     if [ "$F" -lt "$NEED" ]; then log "free ${F} GB < NEED ${NEED} GB before $r; $r NOT started"; echo "before $r: free ${F}" > $E/STOP_DISK_before_$r; continue; fi
-    run_arm $r; rc=$?
+    if [ "$r" = "$START" ] && [ -n "${RESUME_FIRST:-}" ]; then run_arm $r "$RESUME_FIRST"; rc=$?; else run_arm $r; rc=$?; fi
     [ $rc = 1 ] && { log "chain stopped in $r"; [ -n "$done_runs" ] && eval_group $done_runs; exit 1; }
     finish_run $r $rc
     done_runs="$done_runs $r"

@@ -42,3 +42,5 @@ worker() {
 for g in 4 5 6 7; do worker $g & done
 wait
 echo "[$(date '+%F %T')] eval done: $*"
+# Table F (card amendment 2026-11-24): after the Group 2 evaluation, forced 0 / forced 1 runs of the step-100 models
+if [[ " $* " == *" E007-Sshuf-s0 "* || " $* " == *" E007-N-s0 "* ]]; then bash scripts/exp/E007_forced.sh; fi

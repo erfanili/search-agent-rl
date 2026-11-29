@@ -12,7 +12,7 @@ Evaluation cells: E006_tables.metrics / k_coef / signals (same definitions as E0
 Table A (seeds): S and O, seeds 0 (E006-<arm>-s0), 1, 2 (E007-<arm>-s1/-s2); step 100 and each run's peak P2 AUROC step
   among steps 20, 60, 100 (the steps evaluated for every run). Mean, SD (ddof 1) and 95% t-interval (t, df = n - 1)
   over the seeds present.
-Table B (controls and strength): E006-S, E007-N, E007-Sshuf, E007-S-l01, E007-S-l05, E006-O, E006-C at steps 20, 60, 100.
+Table B (controls and strength): E006-S, E007-N, E007-Sshuf, E007-S-l01, E007-S-l05, E006-O, E006-C, E007-C-s1 (optional run 9) at steps 20, 60, 100.
 Table C (analysis-only baselines, start model, no training):
   per question strict accuracy under each action from E002 qwen3b-instruct P2-f0 (forced 0 searches) and P2-f1 (forced
   1 search), 5 samples each (mean of alias_match_strict over the 5).
@@ -190,7 +190,7 @@ def main():
 
     # ---------- Table B
     L += ["### Table B (controls and strength)\n", hdr, sep]
-    for r in ["E006-S-s0", "E007-N-s0", "E007-Sshuf-s0", "E007-S-l01-s0", "E007-S-l05-s0", "E006-O-s0", "E006-C-s0"]:
+    for r in ["E006-S-s0", "E007-N-s0", "E007-Sshuf-s0", "E007-S-l01-s0", "E007-S-l05-s0", "E006-O-s0", "E006-C-s0", "E007-C-s1"]:
         for s in (20, 60, 100):
             L.append(row(r, s))
     L.append("")
@@ -267,6 +267,50 @@ def main():
                  f"{pct(c, 'acc_strict_unknowable')} | {pct(A_, 'acc_unknowable')} | {pct(B_, 'acc_unknowable')} | "
                  f"{f3(c['p_search_knowable'])} / {f3(c['p_search_unknowable'])} | {f3(A_['rate_knowable'])} / {f3(A_['rate_unknowable'])} | "
                  f"{f3(B_['rate_knowable'])} / {f3(B_['rate_unknowable'])} |")
+    L.append("")
+
+    # ---------- Table F: decision-isolated comparison on each run's own forced outcomes (card amendment 2026-11-24)
+    L += ["### Table F (decision-isolated comparison, step 100)\n",
+          "Per-question strict accuracy under each action from the run's OWN step-100 model under P2 forced 0 / forced 1 "
+          "search (E004_eval.py --forced: E002 P2-f0 / P2-f1 settings, 5 samples each, prefix caching off), n = "
+          f"{N} questions. Every gate is evaluated on these outcomes: expected acc = mean over questions of "
+          "p·acc(f1) + (1 − p)·acc(f0). Own policy: p = the run's per-question P2 search share (≥ 1 executed search, "
+          "5 samples). SC-gated / probe-gated: start-model S2 agreement / layer-24 probe k, matched to the run's overall "
+          "rate (as Table C). Random-gated: p = the run's overall rate for every question. Oracle: p = 1 iff "
+          "acc(f1) > acc(f0) (ties: no search), at its own rate. Actual: the run's P2 end-to-end strict accuracy.\n",
+          "| run | search rate | actual % | own policy (forced) % | SC-gated % | probe-gated % | random-gated % | oracle % (rate) | forced 0 all % | forced 1 all % |",
+          "|---|---|---|---|---|---|---|---|---|---|"]
+    for r in ["E006-S-s0", "E006-O-s0"] + [x for x in runs7 if x in ("E007-S-s1", "E007-S-s2", "E007-O-s1", "E007-O-s2", "E007-N-s0", "E007-Sshuf-s0")]:
+        fd = os.path.join(B, "eval", r, "step100")
+        c = get(r, 100, "P2")
+        qs = E6.samples(r, 100, "P2")
+        if c is None or qs is None or not all(os.path.exists(os.path.join(fd, x, "run.json")) for x in ("P2-f0", "P2-f1")):
+            L.append(f"| {r} | — (step-100 P2 or forced outputs missing) | | | | | | | | |")
+            continue
+        g0 = load(os.path.join(fd, "P2-f0", "samples.jsonl"))
+        g1 = load(os.path.join(fd, "P2-f1", "samples.jsonl"))
+        a0 = {i: float(np.mean([E6.strict(x["text"], g0[i]["answers"]) for x in g0[i]["samples"]])) for i in ids}
+        a1 = {i: float(np.mean([E6.strict(x["text"], g1[i]["answers"]) for x in g1[i]["samples"]])) for i in ids}
+        own = {i: float(np.mean([x["n_search"] > 0 for x in qs[i]["samples"]])) for i in ids}
+        rr = c["p_search_all"]
+        pols = {"own": own, "sc": sc_rate(rr), "probe": probe_rate(rr), "random": {i: rr for i in ids},
+                "oracle": {i: float(a1[i] > a0[i]) for i in ids}, "f0": {i: 0.0 for i in ids}, "f1": {i: 1.0 for i in ids}}
+        R = {}
+        for nm, pp in pols.items():
+            v = [pp[i] * a1[i] + (1 - pp[i]) * a0[i] for i in ids]
+            m, se = mean_se(v)
+            R[nm] = {"acc_all": m, "acc_all_se": se, "rate_all": float(np.mean([pp[i] for i in ids]))}
+            for lb in ("knowable", "unknowable"):
+                sel = [i for i in ids if lab[i] == lb]
+                m, se = mean_se([pp[i] * a1[i] + (1 - pp[i]) * a0[i] for i in sel])
+                R[nm][f"acc_{lb}"], R[nm][f"acc_{lb}_se"] = m, se
+                R[nm][f"rate_{lb}"] = float(np.mean([pp[i] for i in sel]))
+            base_rows.append({"table": f"F {nm}", "run": r, "rate": R[nm]["rate_all"], **R[nm]})
+        base_rows.append({"table": "F actual", "run": r, "rate": rr, "acc_all": c["acc_strict_overall"]})
+        L.append(f"| {r} | {f3(rr)} | {pct(c, 'acc_strict_overall')} | {pct(R['own'], 'acc_all')} | {pct(R['sc'], 'acc_all')} | "
+                 f"{pct(R['probe'], 'acc_all')} | {pct(R['random'], 'acc_all')} | {pct(R['oracle'], 'acc_all')} ({f3(R['oracle']['rate_all'])}) | "
+                 f"{pct(R['f0'], 'acc_all')} | {pct(R['f1'], 'acc_all')} |")
+    L.append("")
     L.append("")
     with open(os.path.join(B, "e007_baselines.csv"), "w", newline="") as fh:
         keys = sorted({k for x in base_rows for k in x})
