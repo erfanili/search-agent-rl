@@ -55,6 +55,10 @@ MAX_RESPONSE=${MAX_RESPONSE:-2048}     # whole episode: model turns + retrieved 
 MAX_TOKENS_PER_GPU=${MAX_TOKENS_PER_GPU:-6144}
 VLLM_MEM=${VLLM_MEM:-0.7}              # vLLM has the GPU to itself during rollout (actor offloaded, KV freed after)
 ENFORCE_EAGER=${ENFORCE_EAGER:-False}  # False: CUDA graphs, much faster decoding for a 3B model (verl default: True)
+ROLLOUT_TP=${ROLLOUT_TP:-1}             # vLLM tensor parallel size per rollout server (7B on 24 GB GPUs may need 2)
+LAYERED_SYNC=${LAYERED_SYNC:-0}           # 1: layer-by-layer FSDP -> vLLM weight sync (agent/layered_sync.py via agent.main_ppo_ls)
+ENTRY=verl.trainer.main_ppo; [[ $LAYERED_SYNC == 1 ]] && ENTRY=agent.main_ppo_ls
+export LAYERED_SYNC
 PREFIX_CACHING=${PREFIX_CACHING:-True}   # False: agent/vllm_server.py AsyncvLLMServerNoPrefixCache (verl hard-codes True)
 SERVER_ARGS=()
 if [[ $PREFIX_CACHING == False ]]; then
@@ -130,7 +134,9 @@ TAGS=$REWARD
 NAME=grpo_${MODEL_NAME}_${METHOD}_${TAGS}_${STAMP}
 OUT=${RUN_DIR:-$DATA/logs/$NAME}
 HYDRA_EXTRA=()
-if (( DRY_RUN )); then OUT=$(mktemp -d "$DATA/rt/dry_XXXX"); HYDRA_EXTRA=(--cfg job); fi
+read -r -a _EXTRA <<< "${EXTRA_ARGS:-}"   # extra Hydra overrides, space-separated (e.g. LoRA: actor_rollout_ref.model.lora_rank=64 ...)
+HYDRA_EXTRA+=("${_EXTRA[@]}")
+if (( DRY_RUN )); then OUT=$(mktemp -d "$DATA/rt/dry_XXXX"); HYDRA_EXTRA+=(--cfg job); fi
 mkdir -p "$OUT/rollouts"
 sed -e "s#^\(  dump_dir:\).*#\1 $OUT/rollouts\n  garble_dir: $OUT/garble#" -e "s#^\(  depth_policy:\) *[^ ]*#\1 $DEPTH_POLICY#" \
     configs/agent_loop.yaml > "$OUT/agent_loop.yaml"
@@ -149,13 +155,13 @@ export WANDB_DIR=$OUT WANDB_JOB_TYPE=train WANDB_RUN_GROUP=${GROUP:-$METHOD} WAN
 export WANDB_TAGS="reward:$REWARD,depth:${DEPTH_POLICY},seed:${SEED:-default},model:$MODEL_NAME${RESUME_FROM:+,resumed},git:$(git rev-parse --short HEAD 2>/dev/null || echo none)$(git diff --quiet HEAD 2>/dev/null || echo -dirty)"
 {
     echo "date: $(date -Is)"; echo "git: $(git rev-parse --short HEAD 2>/dev/null || echo none)"
-    echo "method: $METHOD  lr: $LR  model: $MODEL_PATH"; echo "reward: $REWARD  arm: $REWARD_ARM  lam: $ARM_LAM  cost: $ARM_COST"; echo "depth_policy: $DEPTH_POLICY  seed: ${SEED:-default}  resume_from: ${RESUME_FROM:-none}"; echo "gpus: $GPUS (retrieval on $RETRIEVAL_GPU)"; echo "vllm: prefix_caching=$PREFIX_CACHING enforce_eager=$ENFORCE_EAGER"
+    echo "method: $METHOD  lr: $LR  model: $MODEL_PATH"; echo "reward: $REWARD  arm: $REWARD_ARM  lam: $ARM_LAM  cost: $ARM_COST"; echo "depth_policy: $DEPTH_POLICY  seed: ${SEED:-default}  resume_from: ${RESUME_FROM:-none}"; echo "gpus: $GPUS (retrieval on $RETRIEVAL_GPU)"; echo "vllm: prefix_caching=$PREFIX_CACHING enforce_eager=$ENFORCE_EAGER tp=$ROLLOUT_TP"; echo "extra args: ${EXTRA_ARGS:-none}"; echo "layered_sync: $LAYERED_SYNC (entry $ENTRY)"
     echo "batch=$TRAIN_BATCH n=$ROLLOUT_N mini=$MINI_BATCH max_response=$MAX_RESPONSE steps=$TOTAL_STEPS"
     echo "--- agent_loop.yaml"; cat "$OUT/agent_loop.yaml"
 } > "$OUT/config.txt"
 echo "training GPUs: $GPUS (retrieval server on $RETRIEVAL_GPU); output: $OUT"
 
-CUDA_VISIBLE_DEVICES=$GPUS taskset -c "$(cpus_for "$GPUS")" "$PY" -m verl.trainer.main_ppo \
+CUDA_VISIBLE_DEVICES=$GPUS taskset -c "$(cpus_for "$GPUS")" "$PY" -m $ENTRY \
     algorithm.adv_estimator=grpo \
     algorithm.use_kl_in_reward=False \
     data.train_files="$DATA_DIR/train.parquet" \
@@ -183,7 +189,7 @@ CUDA_VISIBLE_DEVICES=$GPUS taskset -c "$(cpus_for "$GPUS")" "$PY" -m verl.traine
     actor_rollout_ref.rollout.n=$ROLLOUT_N \
     "${SEED_ARGS[@]}" \
     actor_rollout_ref.rollout.temperature=1.0 \
-    actor_rollout_ref.rollout.tensor_model_parallel_size=1 \
+    actor_rollout_ref.rollout.tensor_model_parallel_size=$ROLLOUT_TP \
     actor_rollout_ref.rollout.gpu_memory_utilization=$VLLM_MEM \
     actor_rollout_ref.rollout.enforce_eager=$ENFORCE_EAGER \
     "${SERVER_ARGS[@]}" \

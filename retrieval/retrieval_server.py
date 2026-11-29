@@ -33,19 +33,22 @@ QUERY_PREFIX = "query: "
 
 
 class E5QueryEncoder:
-    def __init__(self, model_name, device, max_length=128):
+    def __init__(self, model_name, device, max_length=128, max_batch=0):
         import torch
         from transformers import AutoModel, AutoTokenizer
 
         self.torch = torch
         self.device = device
         self.max_length = max_length
+        self.max_batch = max_batch  # 0: whole request in one forward; else at most this many queries per forward
         dtype = torch.float16 if device.startswith("cuda") else torch.float32
         self.tok = AutoTokenizer.from_pretrained(model_name, use_fast=True)
         self.model = AutoModel.from_pretrained(model_name, torch_dtype=dtype).to(device).eval()
         self.lock = threading.Lock()  # one GPU forward at a time; FAISS search runs outside it
 
     def encode(self, queries):
+        if self.max_batch and len(queries) > self.max_batch:
+            return np.concatenate([self.encode(queries[i:i + self.max_batch]) for i in range(0, len(queries), self.max_batch)])
         torch = self.torch
         with self.lock, torch.inference_mode():
             enc = self.tok(
@@ -75,7 +78,7 @@ class PassageStore:
 
 
 class Retriever:
-    def __init__(self, index_dir, model_name, device, nprobe, max_query_length):
+    def __init__(self, index_dir, model_name, device, nprobe, max_query_length, max_encode_batch=0, timing_log=None):
         with open(os.path.join(index_dir, "index_meta.json")) as f:
             self.meta = json.load(f)
         if self.meta["encoding"]["model"] != model_name:
@@ -91,12 +94,17 @@ class Retriever:
             pass  # flat index: no nprobe
         self.ids = np.load(os.path.join(index_dir, "ids.npy"))
         self.store = PassageStore(index_dir)
-        self.encoder = E5QueryEncoder(model_name, device, max_query_length)
+        self.encoder = E5QueryEncoder(model_name, device, max_query_length, max_encode_batch)
+        self.timing_log = timing_log  # JSONL, one line per request: end time, n queries, encode / search seconds
+        self.timing_lock = threading.Lock()
         self.load_seconds = time.time() - t0
 
     def search(self, queries, k):
-        q = self.encoder.encode(queries)
+        t0 = time.time()
+        q = self.encoder.encode(queries)  # includes the wait for the encoder lock
+        t1 = time.time()
         scores, rows = self.index.search(q, k)
+        t2 = time.time()
         out = []
         for srow, rrow in zip(scores, rows):
             hits = []
@@ -105,6 +113,10 @@ class Retriever:
                     continue
                 hits.append(({"id": str(int(self.ids[r])), "contents": self.store.get(int(r))}, float(s)))
             out.append(hits)
+        if self.timing_log:
+            line = json.dumps({"t": round(time.time(), 3), "n": len(queries), "encode_s": round(t1 - t0, 5), "search_s": round(t2 - t1, 5)})
+            with self.timing_lock, open(self.timing_log, "a") as f:
+                f.write(line + "\n")
         return out
 
 
@@ -163,6 +175,8 @@ def main():
     p.add_argument("--threads", type=int, default=0, help="FAISS OpenMP threads; 0 = default")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--max-encode-batch", type=int, default=0, help="most queries per encoder forward; 0 = no limit")
+    p.add_argument("--timing-log", default=None, help="JSONL: one line per /retrieve request with encode and search seconds")
     a = p.parse_args()
 
     import uvicorn
@@ -173,7 +187,7 @@ def main():
         check_gpus()
     if a.threads:
         faiss.omp_set_num_threads(a.threads)
-    retriever = Retriever(a.index_dir, a.model, a.device, a.nprobe, a.max_query_length)
+    retriever = Retriever(a.index_dir, a.model, a.device, a.nprobe, a.max_query_length, a.max_encode_batch, a.timing_log)
     print(f"loaded {retriever.index.ntotal:,} vectors in {retriever.load_seconds:.0f}s, rss {rss_gb()} GB", flush=True)
     uvicorn.run(make_app(retriever, a.topk), host=a.host, port=a.port, log_level="warning")
 
