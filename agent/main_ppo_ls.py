@@ -2,7 +2,7 @@
 
   LAYERED_SYNC=1 python -m agent.main_ppo_ls <same Hydra overrides as verl.trainer.main_ppo>
 
-Adds runtime_env["worker_process_setup_hook"] = "agent.layered_sync.install" (and passes LAYERED_SYNC /
+Adds runtime_env["worker_process_setup_hook"] = "agent.layered_sync_hook.install" (and passes LAYERED_SYNC /
 LAYERED_SYNC_LOG through env_vars) to the ray.init call of verl.trainer.main_ppo.run_ppo, then runs verl's main.
 With LAYERED_SYNC unset or 0 nothing is added and this is verl's main_ppo.
 """
@@ -21,7 +21,7 @@ def _runtime_env():
         for k in ("LAYERED_SYNC", "LAYERED_SYNC_LOG"):
             if k in os.environ:
                 env["env_vars"][k] = os.environ[k]
-        env["worker_process_setup_hook"] = "agent.layered_sync.install"
+        env["worker_process_setup_hook"] = "agent.layered_sync_hook.install"
     return env
 
 
