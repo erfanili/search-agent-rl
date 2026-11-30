@@ -214,3 +214,100 @@ Erfan's request: "Pause Part B at the next shard boundary (finish the shards in 
   4. On OOM, runs `-ls-m0.3` once with VLLM_MEM 0.3.
   5. Then restarts `E011_partB_7b.sh`. It re-queues all 8 shards, skips shards that have a `run.json`, and restarts 8002 on GPU 7.
 - `E011_partC2_summary.py` now also reports retrieval requests, queries and encode / search seconds per step within each step's generation window.
+- Part B qwen7b-instruct shards 0–3 all exited 0:
+
+| shard | GPU | finished | wall |
+|---|---|---|---|
+| 0 | 5 | 15:07:42 | 14,575 s |
+| 3 | 4 | 15:10:40 | 14,753 s |
+| 1 | 6 | 15:16:11 | 15,084 s |
+| 2 | 7 | 15:22:47 | 15,480 s |
+
+- E011_run_AB.sh then did not exit, and GPUs 4–7 sat idle from 15:22 to 15:36.
+  - Cause: its bare `wait` also waited for two other background children: the subshell that started the retrieval watchdog, and the port-8002 server.
+  - Claude killed that subshell (the watchdog kept running) and the 8002 server, which Decision 5 stops anyway. run_AB then wrote the interim tables (4 of 8 shards) and exited at 15:36:33.
+  - Script fix: `wait $WP` now waits only for the 4 GPU workers.
+- Decision 5 started at 15:36:56.
+
+### Decision 5: execution and result (facts)
+
+- Try 1, `E011-7B-S-P3-full-tp4-ls-try1` (15:38–15:39, 61 s): NCCL `Duplicate GPU detected : rank 0 and rank 1 both on CUDA device` in `ref_init_model`. Cause: the Ray worker_process_setup_hook imported `agent.layered_sync`, which imports vllm and initialises CUDA before Ray sets each actor's CUDA_VISIBLE_DEVICES. The 3B tests built the sharding manager directly, so they did not cover this path.
+  - Fix (worktree `../sar-layered-sync`, uncommitted, after Erfan's merge df09c13): `agent/layered_sync_hook.py`. The hook imports nothing at hook time and swaps the class via a post-import hook when `verl.workers.sharding_manager.fsdp_vllm` is first imported. `agent/main_ppo_ls.py` now points at it. CPU check: no torch or vllm at hook time, and the patched class is used.
+  - The automatic Part B resume (15:39:27, shards 4–7) was stopped 30 s after start, while models were loading. Logs kept as `partB/qwen7b-instruct/shard_{4..7}.aborted-1539.log`.
+- Runs (base df09c13 plus code.patch, from `../sar-layered-sync`; full fine-tuning, TP=4, MAX_TOKENS_PER_GPU 3072, enforce_eager, param + optimizer + ref offload, `LAYERED_SYNC=1`):
+
+| | `E011-7B-S-P3-full-tp4-ls` (VLLM_MEM 0.4) | `E011-7B-S-P3-full-tp4-ls-m0.3` (VLLM_MEM 0.3) |
+|---|---|---|
+| wall until exit | 290 s (15:41–15:46) | 370 s (15:47–15:52) |
+| layered sync (per rank) | 5.9–6.1 s; 29 FSDP units, 339 tensors; torch max allocated 12.43 GiB | 5.7 s; 29 units, 339 tensors; 10.06 GiB |
+| step-1 generation | done (320 episodes) | done (320 episodes) |
+| failure | `torch.OutOfMemoryError` in `update_actor` → `dp_actor.update_policy` (line 470) → `backward` | `torch.OutOfMemoryError` in `update_actor` → `dp_actor.update_policy` (line 482) → `_optimizer_step` (line 287), "Tried to allocate 224 MiB, 76 MiB free" |
+| verl step lines | 0 (the step never completed, so verl's timing_s split was never logged) | 0 |
+
+- Peak MiB per GPU (4 / 5 / 6 / 7) by phase. Windows were read from the 1 s nvidia-smi trace (GPU 4 memory and utilisation transitions), so the boundaries are approximate:
+
+| phase | VLLM_MEM 0.4: window (s from start), peak | VLLM_MEM 0.3: window, peak |
+|---|---|---|
+| init and vLLM profiling (before sync) | 0–127: 23,642 / 20,194 / 20,192 / 20,677 | 0–125: 23,492 / 20,194 / 20,194 / 20,969 |
+| weight sync (layered) | 127–133: 9,674 / 9,674 / 9,674 / 10,159 | 125–131: 9,674 / 9,674 / 9,674 / 10,449 |
+| generation (~54 s / ~52 s) | 133–187: 10,332 / 10,332 / 10,332 / 11,107 | 131–183: 6,420 / 6,420 / 6,420 / 7,195 |
+| old log-prob (~27 s / ~25 s) | 188–215: 20,330 / 16,896 / 16,864 / 17,667 | 183–208: 16,698 / 16,706 / 16,702 / 17,513 |
+| ref log-prob (~25 s / ~26 s) | 229–254: 13,342 / 9,860 / 9,836 / 10,631 | 217–243: 16,798 / 15,786 / 15,892 / 16,599 |
+| update, until OOM | 254–~290: 23,976 / 24,176 / 24,116 / 23,731 | 243–~368: 24,226 / 24,038 / 24,210 / 24,175 |
+
+- GPU 7 includes the 8000 encoder: 772 MiB peak in both runs.
+- Retrieval during step 1 (port 8000, wiki-18; encoder on GPU 7, FAISS on CPU): 74 requests / 74 queries (0.4 run) with mean encode 89.0 ms and mean search 274.5 ms per request; 72 requests / 72 queries (0.3 run) with 23.5 ms and 268.0 ms.
+- Step-1 tables (`summary.md`; reward logged at generation, before the failed update):
+
+| | VLLM_MEM 0.4 | VLLM_MEM 0.3 |
+|---|---|---|
+| P(≥1 search): all / knowable / unknowable | 0.175 / 0.104 / 0.221 | 0.163 / 0.064 / 0.226 |
+| mean total reward: all / knowable / unknowable | 0.553 / 0.992 / 0.272 | 0.581 / 1.037 / 0.289 |
+| regime, knowable: total reward with 0 searches (n) / ≥1 search (n) | 1.016 (112) / 0.785 (13) | 1.042 (117) / 0.973 (8) |
+| regime, unknowable: 0 searches (n) / ≥1 search (n) | 0.162 (152) / 0.660 (43) | 0.160 (151) / 0.730 (44) |
+| parse rate; finish reasons | 1.000; answer 320 | 1.000; answer 320 |
+| truncation (clip ratio) | not logged (no verl step line) | not logged |
+| garbled, by server | 0 / 320 (server 0) | 0 / 320 (server 0) |
+| groups with mixed search | 23/64 | 22/64 |
+
+- Both runs set E005/E006's flag "step-1 executed-search share outside 0.3–0.7" (0.175 and 0.163).
+- Part B resumed at 15:53:05 (E011_partB_7b.sh; shards 4–7).
+
+### Part B, qwen7b-instruct: execution and result (facts)
+
+- Runs: Part A at 10:59–11:00 (encode and verify 57 s, Flat index 1 s; port 8002 serving 84,559 passages, e5 encoder on GPU 7). 3B smoke test passed at 11:04 (exit 0). Shards 0–3 ran 11:04–15:22; Part B was paused (Decision 5) and resumed with shards 4–7 at 15:53–20:07. All 8 shards exited 0 on attempt 1.
+  - Shard wall times: 14,566 / 15,076 / 15,472 / 14,745 / 14,855 / 15,120 / 14,626 / 15,212 s.
+  - 2,570–2,571 questions per shard.
+- Retrieval: 8000 (wiki-18) and 8002 (MuSiQue train) with e5 encoders on GPU 7 and FAISS on CPU. GPU 7 total was 21.1–21.2 GB during the shards.
+  - One watchdog restart of 8002, at 15:36:51–15:37:17 (connection refused). That was right after Claude stopped 8002 to unblock run_AB, between shard rounds, with no shard running.
+- Provenance: each shard writes `git_commit` to its run.json at the end, not the start. Shards 0–3 recorded c6a9995 with 0 dirty files; shards 4–7 recorded c6a9995 with 2 dirty files (the E011_run_AB.sh wait fix and this card). E011_partB.py is the same at both points.
+- Outputs:
+  - `$DATA_ROOT/data/e011_train_pool_qwen7b-instruct.jsonl` (card path `data/e011_train_pool_qwen7b-instruct.jsonl`): 20,562 rows, written at 20:07.
+  - `logs/E011/partB/qwen7b-instruct/{shard_*.jsonl, shard_*.run.json, partB_table.md}`.
+  - The interim 4-shard versions of both files (15:36) were overwritten.
+
+20562 questions; GOLDDOC k = n_hops (P2, own queries) and free P2-MH, 3 samples each; strict rule; mean ± SE (%).
+
+| source | hops | n | solvable | free success on solvable | mixed-group share (solvable) | mixed-group share (all) | GOLDDOC parse | free parse | free mean searches |
+|---|---|---|---|---|---|---|---|---|---|
+| musique | 2 | 5000 | 61.7 ± 0.7 | 31.7 ± 0.7 | 25.8 ± 0.7 | 19.6 ± 0.5 | 100.0 ± 0.0 | 100.0 ± 0.0 | 0.86 |
+| musique | 3 | 4387 | 45.6 ± 0.8 | 30.2 ± 0.9 | 25.5 ± 0.9 | 16.4 ± 0.5 | 100.0 ± 0.0 | 99.9 ± 0.0 | 1.14 |
+| musique | 4 | 1175 | 40.9 ± 1.4 | 31.3 ± 1.7 | 29.7 ± 1.9 | 18.0 ± 1.0 | 99.7 ± 0.1 | 99.8 ± 0.1 | 1.07 |
+| musique | all | 10562 | 52.7 ± 0.5 | 31.1 ± 0.5 | 26.0 ± 0.5 | 18.1 ± 0.3 | 100.0 ± 0.0 | 99.9 ± 0.0 | 1.00 |
+| hotpotqa | 2 | 5000 | 78.9 ± 0.6 | 41.2 ± 0.7 | 21.4 ± 0.6 | 18.6 ± 0.5 | 100.0 ± 0.0 | 99.4 ± 0.1 | 0.68 |
+| hotpotqa | all | 5000 | 78.9 ± 0.6 | 41.2 ± 0.7 | 21.4 ± 0.6 | 18.6 ± 0.5 | 100.0 ± 0.0 | 99.4 ± 0.1 | 0.68 |
+| 2wiki | 2 | 3943 | 85.2 ± 0.6 | 35.8 ± 0.7 | 20.5 ± 0.6 | 19.2 ± 0.6 | 100.0 ± 0.0 | 99.1 ± 0.1 | 1.03 |
+| 2wiki | 4 | 1057 | 91.8 ± 0.8 | 58.8 ± 1.2 | 39.3 ± 1.4 | 39.1 ± 1.3 | 100.0 ± 0.0 | 98.5 ± 0.2 | 2.12 |
+| 2wiki | all | 5000 | 86.6 ± 0.5 | 40.9 ± 0.6 | 24.7 ± 0.6 | 23.4 ± 0.5 | 100.0 ± 0.0 | 98.9 ± 0.1 | 1.26 |
+| all | 2 | 13943 | 74.5 ± 0.4 | 36.6 ± 0.4 | 22.4 ± 0.4 | 19.1 ± 0.3 | 100.0 ± 0.0 | 99.5 ± 0.0 | 0.85 |
+| all | 3 | 4387 | 45.6 ± 0.8 | 30.2 ± 0.9 | 25.5 ± 0.9 | 16.4 ± 0.5 | 100.0 ± 0.0 | 99.9 ± 0.0 | 1.14 |
+| all | 4 | 2232 | 65.0 ± 1.0 | 49.7 ± 1.0 | 36.1 ± 1.1 | 28.0 ± 0.9 | 99.9 ± 0.0 | 99.1 ± 0.1 | 1.56 |
+| all | all | 20562 | 67.3 ± 0.3 | 37.0 ± 0.4 | 24.3 ± 0.3 | 19.5 ± 0.3 | 100.0 ± 0.0 | 99.6 ± 0.0 | 0.99 |
+
+### Part B, qwen3b-instruct (Erfan 2026-11-29 ~21:50)
+
+Erfan's instructions: keep retrieval encoders 8000/8002 and the watchdog up; run Part B for qwen3b-instruct now on GPUs 4–7, with reduced pools as in the earlier order and the same table format as the 7B run; no 7B training or LoRA work until after Erfan's advisor meeting (2026-11-30); when Part B finishes, add a 3B vs 7B comparison table (solvable, free success on solvable, mixed-group share, free mean searches, by source × hops); no commits.
+
+- Launched 21:53:06: `MODELS=qwen3b-instruct nohup bash scripts/exp/E011_run_AB.sh >> $DATA_ROOT/logs/E011/launch.log` (pid 2738523), at commit c6a9995. Dirty files: this card, and the `wait $WP` fix in E011_run_AB.sh.
+- 8 shards of `$DATA_ROOT/data/e011_pool_reduced.jsonl` (20,562 rows, the same pool as the 7B run). Retrieval: the same 8000/8002 servers as the 7B run (encoders on GPU 7, started from `../sar-e011-launcher`); the watchdog has been running since 15:53.
+- The smoke test was skipped: the 3B smoke from 2026-11-28 already exists (`logs/E011/pilot/partB/qwen3b-instruct/shard_0.run.json`).

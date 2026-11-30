@@ -76,8 +76,8 @@ run_job() {  # gpu model shard
 }
 worker() { local g=$1 j; while true; do j=$(flock $Q.lock sh -c "head -n1 $Q; sed -i 1d $Q"); [ -z "$j" ] && break; run_job $g $j; done; }
 log "Part B: $(wc -l < $Q) shard jobs queued"
-for g in 4 5 6 7; do worker $g & done
-wait
+WP=""; for g in 4 5 6 7; do worker $g & WP="$WP $!"; done
+wait $WP   # 2026-11-29: only the workers (a bare wait also waited on the 8002 server and the watchdog subshell)
 for m in $MODELS; do
   $PY scripts/exp/E011_partB_tables.py --model $m > /dev/null 2>> $E/tables.log; log "tables $m exit $?"
 done
